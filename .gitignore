@@ -1,14 +1,26 @@
+# Python & caches
 __pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
 .ipynb_checkpoints/
-*.pyc
 
+# Environments
 .venv/
 venv/
 sentiment_analysis/
 
-models/
+# Local data & scratchpad
+data/
+scratch/
 
+# Legacy heavy artifacts (not used by the serving lab)
 my_awesome_model/
+notebooks/my_awesome_model/
+models/*
+!models/scratch_transformer.pth
+!models/sentencepiece.model
+!models/sentencepiece.vocab
 
+# OS
 .DS_Store
-
