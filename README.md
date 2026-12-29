@@ -1,7 +1,7 @@
 <h1 align="center">Transformer Observability &amp; Serving Lab</h1>
 
 <p align="center">
-  A white-box inference &amp; CPU serving workbench built around <code>chinna_BERT</code> — a ~628k-parameter Transformer encoder trained from scratch in PyTorch.
+  A white-box inference and CPU serving workbench built around <code>chinna_BERT</code>, a ~628k-parameter Transformer encoder trained from scratch in PyTorch.
 </p>
 
 <p align="center">
@@ -17,17 +17,58 @@
 
 ---
 
-## Why I built this
+## At a glance
 
-After finishing Andrej Karpathy's *Zero to Hero* series, I built a small bidirectional encoder (`chinna_BERT`) from scratch in PyTorch and trained it on IMDB movie reviews. Like most student Transformer repos, it originally ended at a notebook, a loss curve, and a basic `/predict` endpoint.
+| Metric | Result | Context |
+| :--- | :--- | :--- |
+| **ONNX FP32 speedup** | **11.3×** at `T=16` (`2.7×` at `T=256`) | `2.056 → 0.182 ms` p50, **`0.000000`** max logit drift |
+| **INT8 artifact size** | **0.665 MB** (`3.64×` smaller) | Down from `2.420 MB` FP32 via `quantize_dynamic` |
+| **Verification** | **36/36 pytest** + `ruff` + `docker build` | Runs on every push in GitHub Actions CI |
+| **Container size** | **281 MB** compressed | Multi-stage, non-root, Linux CPU-only PyTorch |
+| **Model accuracy** | **84.59%** (10k IMDB test split) | From scratch, no pretraining (`628,226` params) |
 
-That leaves out the parts that actually matter when you serve a model:
+```mermaid
+xychart-beta
+    title "CPU p50 Latency by Sequence Length (ms, Apple Silicon ARM, batch=1, 100 runs)"
+    x-axis "Sequence Length (tokens)" [16, 32, 64, 128, 256]
+    y-axis "p50 Latency (ms)" 0 --> 4.2
+    line "pytorch" [2.056, 2.033, 2.100, 2.391, 3.902]
+    line "onnx_fp32" [0.182, 0.278, 0.456, 0.822, 1.426]
+    line "onnx_int8" [0.192, 0.245, 0.363, 0.697, 1.314]
+```
 
-1. **What is the model doing inside?** Inspecting per-head attention matrices `(2 × 4 × T × T)` and proving structural invariants like padding-mask invariance and determinism.
-2. **Where does time go on CPU?** Stage-by-stage timing across tokenization, forward pass, and output shaping as sequence length grows from `T=16` to `T=256`.
-3. **What actually happens when you optimize it for serving?** Comparing the *exact same weights* across **PyTorch eager FP32**, **ONNX Runtime FP32**, and **ONNX Runtime dynamic INT8** on `p50`/`p95` latency, artifact size, and numerical drift — including where quantization overhead makes short sequences *slower*.
+---
+
+## Why I built this (and what the experiment showed)
+
+After finishing Andrej Karpathy's *Zero to Hero* series, I built a small bidirectional encoder (`chinna_BERT`) from scratch in PyTorch and trained it on IMDB movie reviews. Most student Transformer repos stop at the loss curve and a basic `/predict` endpoint, leaving out how the model behaves as a **served system**.
+
+This project freezes the exact same weights and changes **one variable at a time** across CPU serving stacks:
+
+- **PyTorch eager FP32 → ONNX Runtime FP32** isolates the **execution engine** (same 4 bytes per weight; removes Python dispatch overhead and fuses graph ops in C++).
+- **ONNX Runtime FP32 → ONNX Runtime dynamic INT8** isolates **precision** (4 bytes → 1 byte for quantized layers; trades memory bandwidth for small rounding drift and runtime quantize/dequantize overhead).
+
+### Expected vs. measured
+
+| Hypothesis | What I expected | What actually happened |
+| :--- | :--- | :--- |
+| **INT8 speed at `T=16`** | Smaller weights should run faster | **Actually slower** on both `p50` (`0.192` vs `0.182 ms`) and `p95` (`0.347` vs `0.247 ms`), with **`0.0806`** max logit drift. Dynamic quantization overhead dominates tiny `64 × 16` matmuls. |
+| **Speedup as `T` grows** | Constant runtime gap across lengths | **Narrows from `11.3×` → `2.7×`** (`T=16 → 256`). At longer lengths, $O(T^2)$ attention math overtakes Python dispatch overhead. |
+| **INT8 disk compression** | Minimal drop (81.5% of params are `nn.Embedding`) | **`3.64×` smaller** (`2.420 → 0.665 MB`). `onnxruntime 1.32`'s `quantize_dynamic` compressed the embedding `Gather` table too. |
 
 > The original sentiment-analysis app (with DistilBERT & TF-IDF baselines) is preserved under the `legacy-sentiment-app` git tag.
+
+---
+
+## Screenshots
+
+| Live Inspect (Verdict, Tokens & Heatmap) | All 8 Attention Heads (`vs 1/T` diverging scale) |
+| :---: | :---: |
+| ![Live Inspect view with prediction, stage timings, running tokens, and attention matrix](docs/images/inspect-positive.jpg) | ![All 8 attention heads on a shared diverging scale showing head specialization](docs/images/attention-all-heads.jpg) |
+
+| Single-Head Attention (hover readout &amp; scaled weights) |
+| :---: |
+| ![Single-head attention matrix with hover readout and dynamic scaling](docs/images/attention-single.jpg) |
 
 ---
 
@@ -66,43 +107,24 @@ flowchart TD
     B1 -.-> Attn
 ```
 
-*(81.5% of the parameters sit in the `8000 × 64` token embedding table: `512,000 / 628,226`.)*
+Three design choices from the scratch build:
+- **Pre-LN residual blocks** keep a clean gradient highway from input to output (requiring the final `ln_f` after Block 1) and stabilize training over Post-LN.
+- **SentencePiece BPE (`8k` vocab)** replaced an initial character-level attempt that plateaued near `~50%` because `256` chars fits too little context; BPE jumped held-out accuracy to **`84.59%`**.
+- **Masked mean pooling** zeros `<pad>` vectors before averaging across real tokens, casting `mask` to `x.dtype` for ONNX compatibility and clamping the denominator `≥ 1.0` to prevent `0/0 → NaN`.
 
 ---
 
-## Screenshots
+## Tradeoffs & bugs I hit
 
-| Live Inspect (Verdict, Tokens & Heatmap) | All 8 Attention Heads (`vs 1/T` diverging scale) |
-| :---: | :---: |
-| ![Live Inspect view with prediction, stage timings, running tokens, and attention matrix](docs/images/inspect-positive.jpg) | ![All 8 attention heads on a shared diverging scale showing head specialization](docs/images/attention-all-heads.jpg) |
-
-| Single-Head Attention (45° rotated labels & hover readout) |
-| :---: |
-| ![Single-head attention matrix with hover readout and dynamic scaling](docs/images/attention-single.jpg) |
-
----
-
-## A few tradeoffs (and bugs I hit)
-
-- **Catching a silent 58.5% checkpoint overwrite:** While testing the UI with an obviously positive review, the model returned `48% positive / 52% negative`. Checking file timestamps revealed `sentencepiece.model` and `scratch_transformer.pth` had been overwritten a minute apart while poking at the notebook, dropping real accuracy from `83.7%` down to `58.5%`. I wrote a clean, reproducible `scripts/train.py` using the exact serving `ChinnaBERT` + `preprocess_text` (no training/serving skew), saved only the best validation-loss checkpoint, and restored accuracy to **`84.59%`** on the 10k IMDB test split.
-- **Dynamic INT8 isn't always faster:** At `T = 16`, `onnx_int8` is actually **slower** than `onnx_fp32` on both `p50` (`0.192` vs `0.182 ms`) and `p95` (`0.347` vs `0.247 ms`) because runtime quantize/dequantize overhead dominates tiny `64 × 16` matmuls — and introduces **`0.0806` max logit drift**. Once matrices grow (`T = 128–256`), INT8 pulls ahead on both `p50` and `p95` while shrinking disk size **`3.64×`** (`2.420 → 0.665 MB`).
-- **Two ONNX graphs instead of one:** Returning `(logits, attentions)` from a single graph would mix attention-tensor copy overhead into latency benchmarks. Splitting `ServingWrapper` and `InspectWrapper` keeps the hot serving path clean.
+- **Catching a silent 58.5% checkpoint mismatch:** When an obviously positive review came back `48% positive / 52% negative`, a quick check on 200 IMDB reviews showed real accuracy had dropped to `58.5%`. The saved tokenizer and checkpoint had drifted out of sync. Moving training into a standalone `scripts/train.py` that reuses the exact serving `ChinnaBERT` and `preprocess_text` (no training/serving skew) and saves only the best validation-loss checkpoint restored accuracy to **`84.59%`**.
+- **Two ONNX graphs instead of one:** Returning `(logits, attentions)` from a single graph would mix attention-tensor copy overhead into latency benchmarks. Splitting the export into a `logits`-only graph and an `(logits, attentions)` graph keeps the hot serving path clean.
 - **Stripping ~2.5 GB of unused CUDA libs from Docker:** On macOS, `torch` is small, but Linux PyPI pulls 19 NVIDIA/CUDA/Triton packages by default. Pinning an explicit `pytorch-cpu` index in `pyproject.toml` (with `marker = "sys_platform == 'linux'"`) kept the compressed Docker image at **`281 MB`**.
-- **Training/serving skew + all-pad `NaN` guards:** The original `backend/inference.py` skipped lowercasing/HTML stripping (even though SentencePiece was trained on cleaned text) and always right-padded single requests to `256` tokens. The new `src/model/` pipeline matches training preprocessing, supports variable `T ≤ 256` on `B = 1` requests, casts `pool_mask.to(x.dtype)` for ONNX, and clamps the pooling denominator with `.clamp(min=1.0)`.
+- **Training/serving skew & variable-length serving:** The original `backend/inference.py` skipped lowercasing/HTML stripping (even though SentencePiece was trained on cleaned text) and always right-padded single requests to `256` tokens. The new `src/model/` pipeline matches training preprocessing and runs `B = 1` requests at their true sequence length `T ≤ 256`.
 - **Why the ~9 MB weights are committed:** All `chinna_BERT` weights (`2.9 MB`) and ONNX exports (`6.2 MB`) live in git so `git clone && uv run pytest` and GitHub Actions CI work with zero external downloads or credentials. For larger production models, I'd store them in S3, DVC, or Hugging Face Hub.
 
 ---
 
-## Verification & CPU Benchmarks
-
-### Deterministic invariants & API contract tests (`36/36` passing in CI)
-
-| Suite | What it proves |
-| :--- | :--- |
-| `tests/test_model.py` (10) | Output & attention shapes across `(B, T)`, attention rows sum to `1.0`, **padding-mask invariance** (`0.0` weight on `<pad>` + mutating masked IDs leaves logits unchanged), determinism in `.eval()`, finite values, `T > 256` rejection, tokenizer preprocessing/empty guard |
-| `tests/test_parity.py` (9) | All 4 `.onnx` graphs pass `onnx.checker`, PyTorch FP32 ↔ ONNX FP32 parity (`atol=1e-4`) across `T ∈ [16, 64, 256]`, INT8 finite & drift check |
-| `tests/test_runners.py` (7) | Identical `ModelRunner` contract across `pytorch`, `onnx_fp32`, and `onnx_int8` |
-| `tests/test_api.py` (10) | FastAPI `TestClient` happy paths + `400`/`422` validation for bad backend, oversized text, empty preprocessed text, `seq_len > 256`, and capped run counts |
+## Full benchmark & verification details
 
 ### CPU latency sweep (Apple Silicon ARM · `batch=1` · 10 warmup / 100 measured runs)
 
@@ -126,6 +148,15 @@ flowchart TD
 
 *(Note: `Py Peak Alloc (KB)` uses `tracemalloc`, so it tracks Python heap allocations rather than C++ ONNX Runtime memory.)*
 
+### Deterministic invariants & API contract tests (`36/36` passing in CI)
+
+| Suite | What it proves |
+| :--- | :--- |
+| `tests/test_model.py` (10) | Output & attention shapes across `(B, T)`, attention rows sum to `1.0`, **padding-mask invariance** (`0.0` weight on `<pad>` + mutating masked IDs leaves logits unchanged), determinism in `.eval()`, finite values, `T > 256` rejection, tokenizer preprocessing/empty guard |
+| `tests/test_parity.py` (9) | All 4 `.onnx` graphs pass `onnx.checker`, PyTorch FP32 ↔ ONNX FP32 parity (`atol=1e-4`) across `T ∈ [16, 64, 256]`, INT8 finite & drift check |
+| `tests/test_runners.py` (7) | Identical `ModelRunner` contract across `pytorch`, `onnx_fp32`, and `onnx_int8` |
+| `tests/test_api.py` (10) | FastAPI `TestClient` happy paths + `400`/`422` validation for bad backend, oversized text, empty preprocessed text, `seq_len > 256`, and capped run counts |
+
 ---
 
 ## Try it with `curl`
@@ -143,8 +174,6 @@ curl -s -X POST https://transformer-observability-and-serving-lab.onrender.com/b
   -H "Content-Type: application/json" \
   -d '{"seq_lengths": [16, 64, 256], "backends": ["pytorch", "onnx_fp32", "onnx_int8"], "warmup_runs": 3, "measure_runs": 10}'
 ```
-
----
 
 ## Run locally
 
@@ -190,6 +219,6 @@ uv run python -m scripts.benchmark
 ## Stack & notes
 
 - **Model & Serving:** Python 3.13, PyTorch (CPU wheel in Linux), SentencePiece, ONNX, ONNX Runtime (dynamic INT8), NumPy.
-- **API & UI:** FastAPI, Pydantic, Uvicorn, single-file vanilla HTML/CSS/JS workbench (Paper / Charcoal themes, zero build step).
+- **API & UI:** FastAPI, Pydantic, Uvicorn, single-file HTML/CSS/JS.
 - **Tooling & Ops:** `uv`, `pytest`, `ruff`, Docker (multi-stage, non-root), GitHub Actions CI, Render.
-- **[docs/notes.md](docs/notes.md)** — running notes as I built and debugged this.
+- **[docs/notes.md](docs/notes.md):** running notes as I built and debugged this.
