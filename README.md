@@ -5,6 +5,10 @@
 </p>
 
 <p align="center">
+  <img src="docs/images/inspect-positive.jpg" alt="Transformer Observability & Serving Lab live inspection view" width="840" />
+</p>
+
+<p align="center">
   <a href="https://transformer-observability-and-serving-lab.onrender.com/"><strong>Open Live Lab</strong></a> ·
   <a href="https://transformer-observability-and-serving-lab.onrender.com/docs">API Docs</a> ·
   <a href="docs/notes.md">Engineering Notes</a> ·
@@ -17,7 +21,34 @@
 
 ---
 
-## At a glance
+## Why I built this
+
+After finishing Andrej Karpathy's *Zero to Hero* series, I built a small bidirectional Transformer encoder (`chinna_BERT`, ~628k parameters) from scratch in PyTorch and trained it on IMDB movie reviews. Like most student ML repos, it originally stopped at a notebook, a loss curve, and a basic `/predict` route.
+
+That leaves out the engineering questions that actually matter when you serve a model in production:
+
+1. **What is the model doing inside?** Exposing per-head attention matrices `(2 × 4 × T × T)` and proving structural invariants (padding-mask invariance, row-sum normalization, determinism) in CI.
+2. **Where does time go on CPU?** Measuring tokenization, forward pass, and output shaping separately as sequence length grows from `T=16` to `T=256`.
+3. **What actually happens when you optimize it for serving?** Freezing the exact same weights and comparing **PyTorch eager FP32**, **ONNX Runtime FP32**, and **ONNX Runtime dynamic INT8** on `p50`/`p95` latency, disk size, and numerical drift, including where quantization makes short sequences *slower*.
+
+> The original sentiment-analysis app (with DistilBERT & TF-IDF baselines) is preserved under the `legacy-sentiment-app` git tag.
+
+---
+
+## What you can try live
+
+Open the **[Live Lab](https://transformer-observability-and-serving-lab.onrender.com/)** *(free Render instance; may take ~30s to wake on first load)* or hit the **[Swagger API docs](https://transformer-observability-and-serving-lab.onrender.com/docs)**:
+
+- **Inspect (`POST /inspect`):** Paste any short review, switch between `PyTorch`, `ONNX FP32`, and `ONNX INT8` in one click, hover any token to see what it attends to, and compare all 8 attention heads on a shared `vs 1/T` diverging scale.
+- **Benchmark (`POST /benchmark`):** View the Apple Silicon baseline chart and trigger a bounded live CPU sweep directly against the hosted container.
+
+| All 8 Attention Heads (`vs 1/T` diverging scale) | Single-Head Attention (hover readout &amp; scaled weights) |
+| :---: | :---: |
+| ![All 8 attention heads on a shared diverging scale showing head specialization](docs/images/attention-all-heads.jpg) | ![Single-head attention matrix with hover readout and dynamic scaling](docs/images/attention-single.jpg) |
+
+---
+
+## What the benchmarks showed
 
 | Metric | Result | Context |
 | :--- | :--- | :--- |
@@ -37,16 +68,7 @@ xychart-beta
     line "onnx_int8" [0.192, 0.245, 0.363, 0.697, 1.314]
 ```
 
----
-
-## Why I built this (and what the experiment showed)
-
-After finishing Andrej Karpathy's *Zero to Hero* series, I built a small bidirectional encoder (`chinna_BERT`) from scratch in PyTorch and trained it on IMDB movie reviews. Most student Transformer repos stop at the loss curve and a basic `/predict` endpoint, leaving out how the model behaves as a **served system**.
-
-This project freezes the exact same weights and changes **one variable at a time** across CPU serving stacks:
-
-- **PyTorch eager FP32 → ONNX Runtime FP32** isolates the **execution engine** (same 4 bytes per weight; removes Python dispatch overhead and fuses graph ops in C++).
-- **ONNX Runtime FP32 → ONNX Runtime dynamic INT8** isolates **precision** (4 bytes → 1 byte for quantized layers; trades memory bandwidth for small rounding drift and runtime quantize/dequantize overhead).
+By freezing the exact same weights and changing **one variable at a time**, `PyTorch → ONNX FP32` isolates the **execution engine** (same 4 bytes, C++ graph fusion), while `ONNX FP32 → ONNX INT8` isolates **precision** (4 bytes → 1 byte).
 
 ### Expected vs. measured
 
@@ -55,20 +77,6 @@ This project freezes the exact same weights and changes **one variable at a time
 | **INT8 speed at `T=16`** | Smaller weights should run faster | **Actually slower** on both `p50` (`0.192` vs `0.182 ms`) and `p95` (`0.347` vs `0.247 ms`), with **`0.0806`** max logit drift. Dynamic quantization overhead dominates tiny `64 × 16` matmuls. |
 | **Speedup as `T` grows** | Constant runtime gap across lengths | **Narrows from `11.3×` → `2.7×`** (`T=16 → 256`). At longer lengths, $O(T^2)$ attention math overtakes Python dispatch overhead. |
 | **INT8 disk compression** | Minimal drop (81.5% of params are `nn.Embedding`) | **`3.64×` smaller** (`2.420 → 0.665 MB`). `onnxruntime 1.32`'s `quantize_dynamic` compressed the embedding `Gather` table too. |
-
-> The original sentiment-analysis app (with DistilBERT & TF-IDF baselines) is preserved under the `legacy-sentiment-app` git tag.
-
----
-
-## Screenshots
-
-| Live Inspect (Verdict, Tokens & Heatmap) | All 8 Attention Heads (`vs 1/T` diverging scale) |
-| :---: | :---: |
-| ![Live Inspect view with prediction, stage timings, running tokens, and attention matrix](docs/images/inspect-positive.jpg) | ![All 8 attention heads on a shared diverging scale showing head specialization](docs/images/attention-all-heads.jpg) |
-
-| Single-Head Attention (hover readout &amp; scaled weights) |
-| :---: |
-| ![Single-head attention matrix with hover readout and dynamic scaling](docs/images/attention-single.jpg) |
 
 ---
 
