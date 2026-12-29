@@ -13,7 +13,6 @@ from pathlib import Path
 import sentencepiece as spm
 import torch
 import torch.nn.functional as F
-
 from src.model.config import DEFAULT_TOKENIZER_PATH, DEFAULT_WEIGHTS_PATH, ModelConfig
 from src.model.tokenizer import preprocess_text
 from src.model.transformer import ChinnaBERT
@@ -168,7 +167,8 @@ def main() -> None:
 
     print(f"\nDone! Best val_loss={best_val_loss:.4f} saved to {DEFAULT_WEIGHTS_PATH}")
     print(
-        "Next: uv run python -m scripts.export_onnx && uv run python -m scripts.benchmark && uv run pytest -v"
+        "Next: uv run python -m scripts.export_onnx && "
+        "uv run python -m scripts.benchmark && uv run pytest -v"
     )
 
 
